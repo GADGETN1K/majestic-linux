@@ -20,16 +20,29 @@ STEAM = Path.home() / ".local/share/Steam"
 COMMON = STEAM / "steamapps/common"
 CUSTOM = STEAM / "compatibilitytools.d"
 SUFFIX = "-MJLX"
-DISPLAY_SUFFIX = " (MJLX RCX fix)"
+DISPLAY_NAME = "Majestic"
+DISPLAY_SUFFIX = " (Majestic)"
 
 STOCK_PROTON = COMMON / "Proton - Experimental"
 PATCHED_NAME = "Proton-Exp-MJLX"
 PATCHED_PROTON = CUSTOM / PATCHED_NAME
-DEFAULT_LABEL = "Proton Experimental"
 
 OLD = bytes.fromhex("4c871424" "4153" "48812424ffbfffff" "9d" "48cf")
 NEW = bytes.fromhex("4c89d1" "4c871424" "4153" "80642401bf" "9d" "48cf")
 assert len(OLD) == len(NEW) == 17
+
+# Wine's fill_battery_state() (NtPowerInformation/SystemBatteryState) re-reads
+# /sys/class/power_supply on every GetSystemPowerStatus call - there is no cache.
+# On laptops with a slow embedded controller (MSI and friends) one battery read
+# costs ~110 ms, so anything that polls GetSystemPowerStatus every 2 s (Majestic
+# Multiplayer >= 1.26.1, Chromium's battery sampler) turns it into 2-second
+# micro-freezes of the main thread. The constant below is what Wine compares the
+# power_supply "type" file against; if it never matches, battery entries are
+# skipped while the AC adapter is still detected, and the slow ACPI path is
+# never touched. It is a single byte in the game's Wine copy only.
+BATTERY_OLD = b"\x48\xb8Battery\n\x48\x39"  # movabs "Battery\n"; cmp
+BATTERY_NEW = b"\x48\xb8BatterX\n\x48\x39"
+assert len(BATTERY_OLD) == len(BATTERY_NEW)
 
 
 class PatchError(Exception):
@@ -68,7 +81,7 @@ def make_vdf(name: str, display: str) -> str:
 
 
 def default_target() -> Target:
-    return Target(STOCK_PROTON, PATCHED_PROTON, PATCHED_NAME, DEFAULT_LABEL + DISPLAY_SUFFIX)
+    return Target(STOCK_PROTON, PATCHED_PROTON, PATCHED_NAME, DISPLAY_NAME)
 
 
 def target_for(source_id: str = "") -> Target:
@@ -117,6 +130,22 @@ def is_patched(root: Path = PATCHED_PROTON) -> bool:
     return NEW in data and OLD not in data
 
 
+def is_battery_patched(root: Path = PATCHED_PROTON) -> bool:
+    """True when the ACPI battery fix is applied (or is not applicable to this build)."""
+    if not root.is_dir():
+        return False
+    so = find_ntdll(root)
+    if so is None:
+        return False
+    try:
+        data = so.read_bytes()
+    except OSError:
+        return False
+    if BATTERY_NEW in data:
+        return True
+    return data.count(BATTERY_OLD) != 1
+
+
 def check_source(src: Path = STOCK_PROTON) -> None:
     if not src.is_dir():
         raise PatchError(t("err.proton_missing", name=src.name))
@@ -126,6 +155,33 @@ def check_source(src: Path = STOCK_PROTON) -> None:
     count = so.read_bytes().count(OLD)
     if count != 1:
         raise PatchError(t("pp.err.pattern", count=count))
+
+
+def apply_battery_fix(so: Path, log: Log = print) -> bool:
+    """Stop Wine from reading the ACPI battery on every GetSystemPowerStatus call.
+
+    Works on the 64-bit ntdll.so of the patched Proton copy. The patch is a single
+    byte (the "Battery\\n" comparison constant), so it is applied only when that
+    constant is found exactly once. Unknown Proton builds are left untouched.
+    """
+    data = so.read_bytes()
+    if BATTERY_NEW in data:
+        log(t("pp.log.battery_already"))
+        return True
+    count = data.count(BATTERY_OLD)
+    if count != 1:
+        log(t("pp.log.battery_skip", count=count))
+        return False
+    mode = so.stat().st_mode
+    so.chmod(mode | 0o200)
+    try:
+        so.write_bytes(data.replace(BATTERY_OLD, BATTERY_NEW, 1))
+    finally:
+        so.chmod(mode)
+    if BATTERY_NEW not in so.read_bytes():
+        raise PatchError(t("pp.err.verify"))
+    log(t("pp.log.battery_patched"))
+    return True
 
 
 def create_patched_copy(target: Target | None = None, log: Log = print) -> None:
@@ -158,6 +214,7 @@ def create_patched_copy(target: Target | None = None, log: Log = print) -> None:
         if NEW not in so.read_bytes():
             raise PatchError(t("pp.err.verify"))
         log(t("pp.log.patched"))
+    apply_battery_fix(so, log)
     (dst / "compatibilitytool.vdf").write_text(make_vdf(target.name, target.display))
 
 

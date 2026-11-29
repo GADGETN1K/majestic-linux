@@ -163,7 +163,7 @@ def _target() -> patch_proton.Target:
 
 def _proton_dir() -> Path:
     tg = _target()
-    if (tg.patched / "proton").is_file() and is_proton_patched():
+    if (tg.patched / "proton").is_file() and patch_proton.is_patched(tg.patched):
         return tg.patched
     return tg.source
 
@@ -250,7 +250,9 @@ def kill_launcher() -> None:
 
 
 def is_proton_patched() -> bool:
-    return patch_proton.is_patched(_target().patched)
+    """Both the loader patch and the ACPI battery fix must be in place."""
+    root = _target().patched
+    return patch_proton.is_patched(root) and patch_proton.is_battery_patched(root)
 
 
 def create_patched_proton(cfg: Config, log: Log) -> None:

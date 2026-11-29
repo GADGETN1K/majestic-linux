@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import TextIO
+
+RETENTION_DAYS = 5
+RETENTION_SECONDS = RETENTION_DAYS * 24 * 60 * 60
 
 
 def _open_paths(directory: Path) -> set[str]:
@@ -31,6 +35,17 @@ def _open_paths(directory: Path) -> set[str]:
     return found
 
 
+def _remove_if_old(path: Path, cutoff: float) -> bool:
+    """Удаляет лог, если он не менялся дольше срока хранения."""
+    try:
+        if path.is_file() and path.stat().st_mtime < cutoff:
+            path.unlink(missing_ok=True)
+            return True
+    except OSError:
+        pass
+    return False
+
+
 class SessionLog:
     def __init__(self, directory: Path):
         self.dir = directory
@@ -38,20 +53,31 @@ class SessionLog:
         self._fh: TextIO | None = None
 
     def cleanup(self, extra: tuple[Path, ...] = ()) -> None:
+        """Удаляет только логи старше RETENTION_DAYS, остальные сохраняет.
+
+        Файлы, которые ещё открыты другим процессом, не трогаются ни при каких
+        условиях, чтобы не оборвать запись активной сессии.
+        """
         self.dir.mkdir(parents=True, exist_ok=True)
+        cutoff = time.time() - RETENTION_SECONDS
         busy = _open_paths(self.dir)
         for f in self.dir.glob("*.log"):
             if str(f) in busy:
                 continue
-            f.unlink(missing_ok=True)
+            _remove_if_old(f, cutoff)
         for f in extra:
-            f.unlink(missing_ok=True)
+            _remove_if_old(f, cutoff)
 
     def begin(self, prefix: str = "") -> Path:
         self.close()
         self.dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-        self.path = self.dir / f"{prefix}{stamp}.log"
+        path = self.dir / f"{prefix}{stamp}.log"
+        suffix = 2
+        while path.exists():
+            path = self.dir / f"{prefix}{stamp}-{suffix}.log"
+            suffix += 1
+        self.path = path
         self._fh = self.path.open("a", encoding="utf-8", buffering=1)
         return self.path
 

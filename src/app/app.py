@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     QEasingCurve, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, QUrl,
-    QObject, QVariantAnimation, Signal, Slot,
+    QObject, QProcess, QStandardPaths, QStorageInfo, QVariantAnimation, Signal, Slot,
 )
 from PySide6.QtGui import (
     QColor, QDesktopServices, QFont, QIcon, QPainter, QPalette, QPen, QPixmap,
@@ -16,7 +16,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractButton, QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QMainWindow, QPlainTextEdit,
+    QLineEdit, QListWidget, QMainWindow, QPlainTextEdit, QProgressBar,
     QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget,
     QVBoxLayout, QWidget,
 )
@@ -27,6 +27,12 @@ RES_DIR = Path(getattr(sys, "_MEIPASS", SRC_DIR))
 sys.path.insert(0, str(SRC_DIR))
 sys.path.insert(0, str(APP_DIR))
 os.environ.setdefault("QT_LOGGING_RULES", "qt.qpa.services.warning=false")
+
+if "MAJESTIC_STORE" not in os.environ:
+    stored_settings = QSettings(
+        str(Path.home() / ".local/state/majesticrplinux/config.ini"), QSettings.IniFormat,
+    )
+    os.environ["MAJESTIC_STORE"] = str(stored_settings.value("store", "steam"))
 
 import backend.patch as core
 import i18n
@@ -114,13 +120,21 @@ def load_debug(s: QSettings) -> tuple[dict, str]:
     return values, str(s.value("dbg/extra", ""))
 
 
+def launcher_command() -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable]
+    return [sys.executable, str(Path(__file__).resolve())]
+
+
 def load_config(s: QSettings) -> core.Config:
     values, extra = load_debug(s) if s.value("debug", False, type=bool) else ({}, "")
+    disk = str(s.value(f"game_disk/{core.STORE}", ""))
     cfg = core.Config(
         extra_args=str(s.value("extra_args", DEFAULT_ARGS)),
         proton=str(s.value("proton", "")),
         debug=values,
         debug_extra=extra,
+        game_disk=Path(disk) if disk else None,
     )
     core.use_config(cfg)
     return cfg
@@ -597,6 +611,7 @@ class GeneralPage(QWidget):
         cfg = load_config(self.settings)
         if not core.is_installed(cfg):
             self.refresh()
+            self.window().show()
             return
         self._fail_code = None
         if self.settings.value("debug", False, type=bool):
@@ -627,9 +642,14 @@ class GeneralPage(QWidget):
 
     def _on_finished(self, code):
         self.worker.wait()
+        window = self.window()
         if code is None:
-            self.window().close()
+            was_visible = window.isVisible()
+            window.close()
+            if not was_visible:
+                QApplication.quit()
             return
+        window.show()
         self.bus.push(t("gui.finished", code=code))
         self._fail_code = code
         self._set_busy(False)
@@ -637,6 +657,7 @@ class GeneralPage(QWidget):
 
 class InstallPage(QWidget):
     running_changed = Signal(bool)
+    installation_complete = Signal()
 
     GLYPHS = {
         "pending": ("○", "#8a8a8a"),
@@ -859,6 +880,7 @@ class InstallPage(QWidget):
         self.worker.start()
 
     def _on_finished(self, code: int):
+        self.worker.wait()
         self._running = False
         self._packages = ([], "", "")
         self._render_packages()
@@ -870,11 +892,76 @@ class InstallPage(QWidget):
         if self._status_key != "install.status.done":
             self._set_status("install.status.idle" if self._stopping else "install.status.failed")
         self.running_changed.emit(False)
+        if code == 0 and not self._stopping and self._status_key == "install.status.done":
+            self.installation_complete.emit()
+
+
+class GameDiskPicker(QWidget):
+    def __init__(self, settings: QSettings):
+        super().__init__()
+        self.settings = settings
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(5)
+        self.combo = QComboBox()
+        self.combo.setMinimumWidth(280)
+        self.usage = QProgressBar()
+        self.usage.setRange(0, 100)
+        self.usage.setTextVisible(False)
+        self.usage.setFixedHeight(7)
+        self.usage.setStyleSheet(
+            "QProgressBar { background: #353b44; border: 0; border-radius: 3px; }"
+            "QProgressBar::chunk { background: #66a8d7; border-radius: 3px; }"
+        )
+        self.capacity = QLabel()
+        self.capacity.setObjectName("muted")
+        layout.addWidget(self.combo)
+        layout.addWidget(self.usage)
+        layout.addWidget(self.capacity)
+        self.combo.currentIndexChanged.connect(self._select)
+
+    def retranslate(self):
+        key = f"game_disk/{core.STORE}"
+        stored = str(self.settings.value(key, ""))
+        self.combo.blockSignals(True)
+        self.combo.clear()
+        self.combo.addItem(t("settings.disk.auto"), "")
+        volumes = sorted(QStorageInfo.mountedVolumes(), key=lambda volume: volume.rootPath())
+        for volume in volumes:
+            path = volume.rootPath()
+            if (volume.isReady() and not volume.isReadOnly() and volume.bytesTotal() > 0
+                    and volume.device().data().startswith(b"/dev/")
+                    and Path(path).is_mount() and os.access(path, os.W_OK)):
+                name = volume.displayName()
+                self.combo.addItem(f"{name} · {path}" if name and name != path else path, path)
+        index = self.combo.findData(stored)
+        if index < 0:
+            self.combo.addItem(t("settings.disk.offline", path=stored), stored)
+            index = self.combo.count() - 1
+        self.combo.setCurrentIndex(index)
+        self.combo.blockSignals(False)
+        self._show_capacity(stored)
+
+    def _select(self):
+        path = self.combo.currentData()
+        self.settings.setValue(f"game_disk/{core.STORE}", path)
+        self._show_capacity(path)
+
+    def _show_capacity(self, path: str):
+        volume = QStorageInfo(path) if path else QStorageInfo(str(core.PFX))
+        total, free = volume.bytesTotal(), volume.bytesAvailable()
+        available = total > 0 and free >= 0 and (not path or Path(path).is_mount())
+        self.usage.setVisible(available)
+        self.capacity.setVisible(available)
+        if available:
+            self.usage.setValue(round(100 * (total - free) / total))
+            self.capacity.setText(t("settings.disk.capacity", free=free / 2**30, total=total / 2**30))
 
 
 class SettingsPage(QWidget):
     language_changed = Signal(str)
     proton_changed = Signal()
+    store_changed = Signal(str)
 
     def __init__(self, settings: QSettings):
         super().__init__()
@@ -892,10 +979,23 @@ class SettingsPage(QWidget):
         self.lang_row = SettingRow(self.lang_switch)
         root.addWidget(self.lang_row)
 
+        self.store = QComboBox()
+        self.store.addItem("Steam", "steam")
+        self.store.addItem("Heroic (Epic Games)", "heroic")
+        self.store.setCurrentIndex(max(0, self.store.findData(core.STORE)))
+        self.store.activated.connect(lambda _: self.store_changed.emit(self.store.currentData()))
+        self.store_row = SettingRow(self.store)
+        root.addWidget(self.store_row)
+
+        self.disk = GameDiskPicker(settings)
+        self.disk_row = SettingRow(self.disk)
+        root.addWidget(self.disk_row)
+
         self.proton = ProtonPicker(settings)
         self.proton.changed.connect(self.proton_changed)
         self.proton_row = SettingRow(self.proton)
         root.addWidget(self.proton_row)
+        self.proton_row.setVisible(not core.HEROIC)
 
         self.args = ArgsEditor(settings)
         self.args_row = SettingRow(self.args)
@@ -906,10 +1006,15 @@ class SettingsPage(QWidget):
 
     def set_locked(self, locked: bool):
         self.proton.setEnabled(not locked)
+        self.store.setEnabled(not locked)
+        self.disk.setEnabled(not locked)
 
     def retranslate(self):
         self.title.setText(t("nav.settings"))
         self.lang_row.set_texts(t("settings.language.title"), t("settings.language.desc"))
+        self.store_row.set_texts(t("settings.store.title"), t("settings.store.desc"))
+        self.disk_row.set_texts(t("settings.disk.title"), t("settings.disk.desc"))
+        self.disk.retranslate()
         self.proton_row.set_texts(t("settings.proton.title"), t("settings.proton.desc"))
         self.proton.retranslate()
         self.args_row.set_texts(t("settings.args.title"), t("settings.args.desc"))
@@ -1119,12 +1224,8 @@ class AddPage(QWidget):
         self.shortcut_status.setText(t(key, **kw))
 
     def make_shortcut(self):
-        if getattr(sys, "frozen", False):
-            command = [sys.executable]
-        else:
-            command = [sys.executable, str(Path(__file__).resolve())]
         try:
-            path = core.create_shortcut(ICON_PNG, command)
+            path = core.create_shortcut(ICON_PNG, [*launcher_command(), "--from-menu"])
         except (core.SetupError, OSError) as e:
             self._set_shortcut_msg("add.shortcut.error", err=e)
             return
@@ -1212,16 +1313,18 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(page)
         self.settings_page.language_changed.connect(self.apply_language)
         self.settings_page.proton_changed.connect(self.on_proton_changed)
+        self.settings_page.store_changed.connect(self.change_store)
         self.general.running_changed.connect(self.installer.set_locked)
         self.general.running_changed.connect(self.settings_page.set_locked)
         self.installer.running_changed.connect(self.general.set_locked)
         self.installer.running_changed.connect(self.settings_page.set_locked)
+        self.installer.installation_complete.connect(self.launch_after_install)
         outer.addWidget(self.stack, 1)
 
         self.add_page.debug_toggled.connect(self.set_debug_visible)
         self.set_debug_visible(self.settings.value("debug", False, type=bool))
         self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
-        self.nav.setCurrentRow(0)
+        self.nav.setCurrentRow(2 if "--settings" in sys.argv else 0)
 
     def closeEvent(self, event):
         workers = [w for w in (self.general.worker, self.installer.worker) if w and w.isRunning()]
@@ -1242,6 +1345,35 @@ class MainWindow(QMainWindow):
         if not visible and self.nav.currentRow() == DEBUG_ROW:
             self.nav.setCurrentRow(DEBUG_ROW - 1)
 
+    def change_store(self, provider: str):
+        if provider == core.STORE:
+            return
+        if core.launcher_running():
+            self.settings_page.store.setCurrentIndex(self.settings_page.store.findData(core.STORE))
+            QMessageBox.information(self, t("settings.store.title"), t("settings.disk.running"))
+            return
+        args = [] if getattr(sys, "frozen", False) else [str(Path(__file__).resolve())]
+        args.extend([f"--store={provider}", "--settings"])
+        previous = self.settings.value("store")
+        self.settings.setValue("store", provider)
+        self.settings.sync()
+        started, _ = QProcess.startDetached(sys.executable, args)
+        if started:
+            self.close()
+        else:
+            if previous is None:
+                self.settings.remove("store")
+            else:
+                self.settings.setValue("store", previous)
+            self.settings.sync()
+            self.settings_page.store.setCurrentIndex(self.settings_page.store.findData(core.STORE))
+            QMessageBox.warning(self, t("settings.store.title"), t("settings.store.restart_error"))
+
+    def launch_after_install(self):
+        if self.isVisible():
+            self.nav.setCurrentRow(0)
+            self.general.start()
+
     def on_proton_changed(self):
         self.general.refresh()
         self.nav.setCurrentRow(1)
@@ -1256,6 +1388,13 @@ class MainWindow(QMainWindow):
 
 
 if __name__ == "__main__":
+    if "--install-shortcut" in sys.argv:
+        try:
+            print(core.create_shortcut(ICON_PNG, [*launcher_command(), "--from-menu"]))
+        except (core.SetupError, OSError) as exc:
+            print(exc, file=sys.stderr)
+            sys.exit(1)
+        sys.exit(0)
     if "--launch-epic" in sys.argv:
         try:
             sys.exit(core.launch_epic_bridge())
@@ -1271,5 +1410,8 @@ if __name__ == "__main__":
     app.setStyleSheet(STYLE)
 
     win = MainWindow()
-    win.show()
+    if "--from-menu" in sys.argv and win.general.play.isEnabled():
+        QTimer.singleShot(0, win.general.start)
+    else:
+        win.show()
     sys.exit(app.exec())

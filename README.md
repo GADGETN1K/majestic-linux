@@ -43,6 +43,17 @@ chmod +x ~/majestic-linux/majestic-rp-linux
 
 Нужны Python 3 и `pip`.
 
+Из каталога клона запусти:
+
+```bash
+./install.sh
+```
+
+Скрипт подготовит `.venv` и добавит **Majestic RP Linux** в меню приложений.
+При первом запуске из меню выбери Steam или Heroic в настройках и установи Majestic. После установки ярлык открывает Majestic Launcher напрямую.
+
+Для сборки отдельного бинарника:
+
 ```bash
 git clone https://github.com/qustsubush/majestic-linux.git
 cd majestic-linux

@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -24,7 +25,10 @@ Log = Callable[[str], None]
 
 APP_ID = 271590
 EPIC_LEGACY_ID = "9d2d0eb64d5c44529cece33fe2a46482"
-STORE = os.environ.get("MAJESTIC_STORE", "steam")
+STORE = next(
+    (arg.removeprefix("--store=") for arg in sys.argv if arg in ("--store=steam", "--store=heroic")),
+    os.environ.get("MAJESTIC_STORE", "steam"),
+)
 HEROIC = STORE == "heroic"
 HEROIC_ERROR = ""
 HEROIC_PROTON = None
@@ -128,6 +132,7 @@ class Config:
     proton: str = ""
     debug: dict = field(default_factory=dict)
     debug_extra: str = ""
+    game_disk: Path | None = None
 
 
 _current: subprocess.Popen | None = None
@@ -853,6 +858,55 @@ def open_dir(path: Path) -> None:
         raise SetupError(t("err.cmd_not_found", cmd="xdg-open"))
 
 
+def _set_game_disk(mount: Path, log: Log) -> None:
+    if launcher_running():
+        raise SetupError(t("settings.disk.running"))
+    if not mount.is_absolute() or not mount.is_mount() or not os.access(mount, os.W_OK):
+        raise SetupError(t("settings.disk.unavailable", path=mount))
+
+    drives = PFX / "dosdevices"
+    for letter in "hdefgijklmnopqrstuvwxy":
+        link = drives / f"{letter}:"
+        if link.is_symlink() and link.resolve() == mount.resolve():
+            break
+    else:
+        for letter in "hdefgijklmnopqrstuvwxy":
+            link = drives / f"{letter}:"
+            if not os.path.lexists(link):
+                link.symlink_to(mount, target_is_directory=True)
+                break
+        else:
+            raise SetupError(t("settings.disk.no_letter"))
+
+    launcher = find_launcher()
+    if launcher is None:
+        raise SetupError(t("err.launcher_missing"))
+    user = launcher.parents
+    profile = next((path for path in user if path.parent.name == "users"), None)
+    if profile is None:
+        raise SetupError(t("settings.disk.unavailable", path=mount))
+    prefs = profile / "AppData/Roaming/majestic-launcher/prefs.latest.json"
+    try:
+        values = json.loads(prefs.read_text()) if prefs.is_file() else {}
+    except (OSError, ValueError) as exc:
+        raise SetupError(t("settings.disk.prefs", err=exc)) from exc
+    if not isinstance(values, dict):
+        raise SetupError(t("settings.disk.prefs", err=prefs))
+    drive = f"{letter.upper()}:"
+    if values.get("gameDisk") != drive or values.get("gameDiskExplicit") is not True:
+        prefs.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=prefs.parent, delete=False) as file:
+            temporary = Path(file.name)
+            try:
+                json.dump({**values, "gameDisk": drive, "gameDiskExplicit": True}, file,
+                          ensure_ascii=False, indent=2)
+                file.flush()
+                temporary.replace(prefs)
+            finally:
+                temporary.unlink(missing_ok=True)
+    log(t("settings.disk.applied", path=mount, drive=drive))
+
+
 def launch(cfg: Config, log: Log, detach_out=None) -> int | None:
     use_config(cfg)
     if find_launcher() is None:
@@ -860,6 +914,8 @@ def launch(cfg: Config, log: Log, detach_out=None) -> int | None:
     _cancel.clear()
     STATE.mkdir(parents=True, exist_ok=True)
     _log_debug_setup(cfg, log)
+    if cfg.game_disk is not None:
+        _set_game_disk(cfg.game_disk, log)
     if HEROIC:
         _register_heroic_protocol(cfg, log)
     else:
@@ -886,8 +942,6 @@ def _desktop_quote(arg: str) -> str:
 
 
 def create_shortcut(icon_png: Path, command: list[str]) -> Path:
-    if HEROIC:
-        command = ["env", "MAJESTIC_STORE=heroic", *command]
     if not icon_png.is_file():
         raise SetupError(t("err.icon_missing", path=icon_png))
     w, h = _png_size(icon_png)
@@ -908,7 +962,7 @@ def create_shortcut(icon_png: Path, command: list[str]) -> Path:
         "Comment=Installation, patches and launch of the Majestic launcher on Linux\n"
         "Comment[ru]=Установка, патчи и запуск лаунчера Majestic на Linux\n"
         f"Exec={exec_line}\n"
-        f"Icon={SHORTCUT_ID}\n"
+        f"Icon={icon_dst}\n"
         "Terminal=false\n"
         "Categories=Game;\n"
         f"StartupWMClass={SHORTCUT_ID}\n",
@@ -916,7 +970,8 @@ def create_shortcut(icon_png: Path, command: list[str]) -> Path:
     )
     desktop.chmod(0o755)
     for cmd in (["gtk-update-icon-cache", "-q", "-t", str(share / "icons/hicolor")],
-                ["update-desktop-database", str(apps)]):
+                ["update-desktop-database", str(apps)],
+                ["kbuildsycoca6"]):
         try:
             subprocess.run(cmd, capture_output=True, env=_base_env())
         except FileNotFoundError:

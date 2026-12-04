@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -22,10 +23,52 @@ from i18n import t
 Log = Callable[[str], None]
 
 APP_ID = 271590
+EPIC_LEGACY_ID = "9d2d0eb64d5c44529cece33fe2a46482"
+STORE = os.environ.get("MAJESTIC_STORE", "steam")
+HEROIC = STORE == "heroic"
+HEROIC_ERROR = ""
+HEROIC_PROTON = None
+HEROIC_CONFIG = None
+
+
+def _heroic_game():
+    home = Path.home()
+    native = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config")) / "heroic"
+    flatpak = home / ".var/app/com.heroicgameslauncher.hgl/config/heroic"
+    for folder in (native, flatpak):
+        manifest = folder / "legendaryConfig/legendary/installed.json"
+        if not manifest.is_file():
+            continue
+        installed = json.loads(manifest.read_text())
+        if EPIC_LEGACY_ID not in installed:
+            continue
+        game = installed[EPIC_LEGACY_ID]
+        settings_file = folder / "GamesConfig" / f"{EPIC_LEGACY_ID}.json"
+        settings = json.loads(settings_file.read_text())[EPIC_LEGACY_ID]
+        wine = settings["wineVersion"]
+        if wine["type"] != "proton":
+            raise ValueError("Выбери Proton в настройках GTA V Legacy в Heroic.")
+        proton = Path(wine["bin"]).expanduser()
+        if not proton.is_file():
+            raise ValueError(f"Proton из настроек Heroic недоступен: {proton}")
+        return (
+            Path(game["install_path"]).expanduser(),
+            Path(settings["winePrefix"]).expanduser(),
+            proton.parent,
+            folder,
+        )
+    raise ValueError("Heroic не зарегистрировал установленную GTA V Legacy из Epic.")
+
+
 STEAM = Path.home() / ".local/share/Steam"
 GTA_DIR = STEAM / "steamapps/common/Grand Theft Auto V"
 COMPAT = STEAM / "steamapps/compatdata" / str(APP_ID)
-PFX = COMPAT / "pfx"
+if HEROIC:
+    try:
+        GTA_DIR, COMPAT, HEROIC_PROTON, HEROIC_CONFIG = _heroic_game()
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        HEROIC_ERROR = str(e)
+PFX = (COMPAT / "pfx").resolve() if HEROIC else COMPAT / "pfx"
 
 SHORTCUT_NAME = "Majestic RP Linux"
 SHORTCUT_ID = "majesticrplinux"
@@ -34,7 +77,7 @@ STATE = Path.home() / ".local/state/majesticrplinux"
 SHIM_SO = STATE / "nolcall.so"
 LOGS_DIR = STATE / "logs"
 LEGACY_LOG = STATE / "launcher.log"
-UPDATE_STATE = STATE / "applied_update.txt"
+UPDATE_STATE = STATE / ("applied_update_heroic.txt" if HEROIC else "applied_update.txt")
 
 STEAM_BAT = PFX / "drive_c/majestic/steam-run.bat"
 OLD_STEAM_BAT = PFX / "drive_c/steam-run.bat"
@@ -146,6 +189,8 @@ def stop(force: bool = False) -> None:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL if force else signal.SIGTERM)
         except ProcessLookupError:
             pass
+    if HEROIC and (HEROIC_ERROR or not (PFX / "system.reg").is_file()):
+        return
     wineserver = _proton_dir() / "files/bin/wineserver"
     if wineserver.is_file():
         subprocess.run([str(wineserver), "-k"], env={**_base_env(), "WINEPREFIX": str(PFX)},
@@ -158,6 +203,12 @@ def use_config(cfg: Config) -> None:
 
 
 def _target() -> patch_proton.Target:
+    if HEROIC_PROTON is not None:
+        if HEROIC_PROTON.name.endswith(patch_proton.SUFFIX) and patch_proton.is_patched(HEROIC_PROTON):
+            return patch_proton.Target(
+                HEROIC_PROTON, HEROIC_PROTON, HEROIC_PROTON.name, HEROIC_PROTON.name,
+            )
+        return patch_proton.target_for(f"path:{HEROIC_PROTON}")
     return patch_proton.target_for(_proton_id)
 
 
@@ -183,6 +234,13 @@ def _env(cfg: Config, preload: bool = False) -> dict:
         SteamAppId=str(APP_ID),
         SteamGameId=str(APP_ID),
     )
+    if HEROIC:
+        env.update(
+            SteamAppId="0",
+            SteamGameId="0",
+            STEAM_COMPAT_INSTALL_PATH=str(GTA_DIR),
+            WINEPREFIX=str(PFX),
+        )
     if preload and SHIM_SO.is_file():
         old = env.get("LD_PRELOAD", "")
         env["LD_PRELOAD"] = f"{SHIM_SO}:{old}" if old else str(SHIM_SO)
@@ -209,8 +267,9 @@ def install_command(pkgs: list[str]) -> str | None:
 
 def missing_packages(cfg: Config) -> list[str]:
     miss = []
-    if not shutil.which("protontricks"):
-        miss.append("protontricks")
+    prefix_tool = "winetricks" if HEROIC else "protontricks"
+    if not shutil.which(prefix_tool):
+        miss.append(prefix_tool)
     if not is_shim_built() and not shutil.which("gcc"):
         miss.append("gcc")
     return miss
@@ -240,6 +299,9 @@ def wait_for_packages(cfg: Config, log: Log, on_missing: Callable[[list[str], st
 
 def find_launcher() -> Path | None:
     base = PFX / "drive_c/users/steamuser/AppData/Local"
+    if HEROIC and not base.is_dir():
+        base = next((p for p in (PFX / "drive_c/users").glob("*/AppData/Local")
+                     if p.parents[1].name not in ("Public", "Default")), base)
     if not base.is_dir():
         return None
     return next(base.rglob("Majestic Launcher.exe"), None)
@@ -333,15 +395,27 @@ def is_powershell_installed() -> bool:
 
 
 def install_powershell(cfg: Config, log: Log) -> None:
-    _run(["protontricks", str(APP_ID), "powershell"], log)
+    if HEROIC:
+        wine_bin = _proton_dir() / "files/bin"
+        env = _env(cfg)
+        env.update(WINE=str(wine_bin / "wine"), WINESERVER=str(wine_bin / "wineserver"))
+        _run(["winetricks", "-q", "powershell"], log, env=env)
+    else:
+        _run(["protontricks", str(APP_ID), "powershell"], log)
     if not is_powershell_installed():
         raise SetupError(t("err.powershell"))
+
+
+def _windows_command(exe: Path, *args) -> list:
+    if HEROIC:
+        return [proton_bin(), "run", exe, *args]
+    return ["protontricks-launch", "--appid", str(APP_ID), exe, *args]
 
 
 def install_launcher(cfg: Config, log: Log) -> None:
     installer = CACHE / "MajesticLauncherSetup.exe"
     _download(SETUP_URL, installer, log)
-    _run(["protontricks-launch", "--appid", str(APP_ID), installer], log,
+    _run(_windows_command(installer), log,
          env=_env(cfg))
     log(t("log.wait_install"))
     time.sleep(5)
@@ -452,7 +526,7 @@ class Step:
 
 def steps(cfg: Config) -> list[Step]:
     use_config(cfg)
-    return [
+    items = [
         Step(t("step.proton"), is_proton_patched, create_patched_proton),
         Step(t("step.compat"), is_compat_tool_set, set_compat_tool),
         Step(t("step.powershell"), is_powershell_installed, install_powershell),
@@ -461,6 +535,10 @@ def steps(cfg: Config) -> list[Step]:
         Step(t("step.emoji"), is_emoji_installed, install_emoji, optional=True),
         Step(t("step.ru_fix"), is_shim_built, build_shim),
     ]
+    if HEROIC:
+        items = [item for item in items
+                 if item.run not in (set_compat_tool, patch_steam_handler)]
+    return items
 
 
 def required_done(cfg: Config) -> bool:
@@ -468,6 +546,9 @@ def required_done(cfg: Config) -> bool:
 
 
 def is_installed(cfg: Config) -> bool:
+    if HEROIC and (HEROIC_ERROR or not (GTA_DIR / "GTA5.exe").is_file()
+                   or not (PFX / "system.reg").is_file()):
+        return False
     return not missing_packages(cfg) and required_done(cfg)
 
 
@@ -478,6 +559,14 @@ def install(cfg: Config, log: Log,
     on_step = on_step or (lambda i, state: None)
     on_missing = on_missing or (lambda pkgs, command, manager: None)
     _cancel.clear()
+    if HEROIC:
+        if HEROIC_ERROR:
+            raise SetupError(f"Heroic: {HEROIC_ERROR}")
+        if not (GTA_DIR / "GTA5.exe").is_file():
+            raise SetupError(f"GTA V Legacy (GTA5.exe) не найдена в {GTA_DIR}")
+        if not (PFX / "system.reg").is_file():
+            raise SetupError(f"Сначала один раз запусти GTA V Legacy через Heroic. "
+                             f"Префикс ещё не создан: {PFX}")
     if not GTA_DIR.is_dir():
         raise SetupError(t("err.gta_missing"))
     if not PFX.is_dir():
@@ -583,6 +672,9 @@ def _update_signature(path: Path) -> str:
 
 def find_pending_update() -> Path | None:
     base = PFX / "drive_c/users/steamuser/AppData/Local"
+    if HEROIC and not base.is_dir():
+        base = next((p for p in (PFX / "drive_c/users").glob("*/AppData/Local")
+                     if p.parents[1].name not in ("Public", "Default")), base)
     if not base.is_dir():
         return None
     files = [f for pattern in UPDATE_GLOBS for f in base.glob(pattern) if f.is_file()]
@@ -603,7 +695,7 @@ def apply_pending_update(cfg: Config, log: Log) -> bool:
     log(t("log.update_found", name=upd.name))
     kill_launcher()
     _wait_until(lambda: not launcher_running(), 10)
-    code = _run(["protontricks-launch", "--appid", str(APP_ID), upd, *UPDATE_ARGS], log,
+    code = _run(_windows_command(upd, *UPDATE_ARGS), log,
                 env=_env(cfg), check=False)
     STATE.mkdir(parents=True, exist_ok=True)
     UPDATE_STATE.write_text(_update_signature(upd))
@@ -613,6 +705,72 @@ def apply_pending_update(cfg: Config, log: Log) -> bool:
         return True
     log(t("log.update_not_started"))
     return False
+
+
+def _heroic_binaries() -> Path:
+    heroic = shutil.which("heroic")
+    roots = [Path("/usr/lib/heroic-games-launcher"), Path("/opt/Heroic/resources")]
+    if heroic:
+        roots.insert(0, Path(heroic).resolve().parent / "resources")
+    for root in roots:
+        binaries = root / "app.asar.unpacked/build/bin/x64"
+        if (binaries / "linux/legendary").is_file():
+            return binaries
+    raise SetupError("Не найден Legendary из нативной установки Heroic.")
+
+
+def launch_epic_bridge() -> int:
+    if HEROIC_ERROR or HEROIC_CONFIG is None:
+        raise SetupError(HEROIC_ERROR or "Запусти обработчик в режиме Heroic.")
+    binaries = _heroic_binaries()
+    epic_exe = PFX / "drive_c/windows/command/EpicGamesLauncher.exe"
+    if not epic_exe.is_file():
+        epic_exe.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(binaries / "win32/EpicGamesLauncher.exe", epic_exe)
+    env = _env(Config())
+    env.update(
+        LEGENDARY_CONFIG_PATH=str(HEROIC_CONFIG / "legendaryConfig/legendary"),
+        LEGENDARY_WRAPPER_EXE=r"C:\windows\command\EpicGamesLauncher.exe",
+    )
+    wrapper = shlex.join([str(proton_bin()), "runinprefix"])
+    result = subprocess.run(
+        [str(binaries / "linux/legendary"), "launch", EPIC_LEGACY_ID,
+         "--no-wine", "--wrapper", wrapper],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return result.returncode
+
+
+def _install_epic_desktop_handler(log: Log) -> None:
+    _heroic_binaries()
+    data_home = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+    desktop = data_home / "applications/majestic-epic-bridge.desktop"
+    desktop.parent.mkdir(parents=True, exist_ok=True)
+    argv = ["env", "MAJESTIC_STORE=heroic", sys.executable]
+    if not getattr(sys, "frozen", False):
+        argv.append(str(Path(__file__).resolve().parents[1] / "app/app.py"))
+    argv.append("--launch-epic")
+    command = " ".join(_desktop_quote(arg) for arg in argv)
+    content = (
+        "[Desktop Entry]\nType=Application\nName=Majestic Epic Bridge\nNoDisplay=true\n"
+        f"Exec={command} %u\nMimeType=x-scheme-handler/majestic-epic;\n"
+    )
+    if not desktop.exists() or desktop.read_text() != content:
+        desktop.write_text(content)
+    _run(["xdg-mime", "default", desktop.name, "x-scheme-handler/majestic-epic"], log)
+
+
+def _register_heroic_protocol(cfg: Config, log: Log) -> None:
+    key = r"HKLM\Software\Classes\com.epicgames.launcher"
+    _install_epic_desktop_handler(log)
+    uri = "majestic-epic://launch"
+    command = rf'C:\windows\system32\winebrowser.exe "{uri}"'
+    for subkey, name, value in (
+        (key, ["/ve"], "URL:Epic Games Launcher"),
+        (key, ["/v", "URL Protocol"], ""),
+        (key + r"\shell\open\command", ["/ve"], command),
+    ):
+        proton_run(["reg", "add", subkey, *name, "/t", "REG_SZ", "/d", value, "/f"], cfg, log)
 
 
 def _link_steam_drive(log: Log) -> None:
@@ -630,8 +788,7 @@ def _launcher_cmd(cfg: Config) -> tuple[Path, list]:
     if exe is None:
         raise SetupError(t("err.launcher_missing"))
     wrappers = debug.resolve(cfg.debug, cfg.debug_extra).wrappers
-    return exe, [*wrappers, "protontricks-launch", "--appid", str(APP_ID), exe,
-                 *shlex.split(cfg.extra_args)]
+    return exe, [*wrappers, *_windows_command(exe, *shlex.split(cfg.extra_args))]
 
 
 def _spawn_detached(cfg: Config, log: Log, out) -> int | None:
@@ -703,7 +860,10 @@ def launch(cfg: Config, log: Log, detach_out=None) -> int | None:
     _cancel.clear()
     STATE.mkdir(parents=True, exist_ok=True)
     _log_debug_setup(cfg, log)
-    _link_steam_drive(log)
+    if HEROIC:
+        _register_heroic_protocol(cfg, log)
+    else:
+        _link_steam_drive(log)
     updated = apply_pending_update(cfg, log)
     if detach_out is None:
         return _run_watched(cfg, log, updated)
@@ -726,6 +886,8 @@ def _desktop_quote(arg: str) -> str:
 
 
 def create_shortcut(icon_png: Path, command: list[str]) -> Path:
+    if HEROIC:
+        command = ["env", "MAJESTIC_STORE=heroic", *command]
     if not icon_png.is_file():
         raise SetupError(t("err.icon_missing", path=icon_png))
     w, h = _png_size(icon_png)

@@ -1256,6 +1256,12 @@ class MainWindow(QMainWindow):
 
 
 if __name__ == "__main__":
+    if "--launch-epic" in sys.argv:
+        try:
+            sys.exit(core.launch_epic_bridge())
+        except (core.SetupError, OSError) as exc:
+            print(exc, file=sys.stderr)
+            sys.exit(1)
     app = QApplication(sys.argv)
     app.setApplicationName(APP_ID)
     app.setDesktopFileName(DESKTOP_ID)

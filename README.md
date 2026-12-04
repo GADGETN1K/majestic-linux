@@ -60,6 +60,22 @@ python3 -m venv .venv
 .venv/bin/python src/app/app.py
 ```
 
+## Epic Games через Heroic
+
+Нужны нативный Heroic с установленной GTA V Legacy, Proton, `winetricks` и
+`xdg-mime`. Запусти GTA V Legacy из Heroic хотя бы один раз, чтобы создать
+префикс и войти в Rockstar Games Launcher.
+
+Из исходников запусти приложение с `MAJESTIC_STORE=heroic`:
+
+```bash
+MAJESTIC_STORE=heroic .venv/bin/python src/app/app.py
+```
+
+Для собранного приложения используй `MAJESTIC_STORE=heroic ./dist/majestic-rp-linux`.
+В разделе «Установка» подготовь префикс. Приложение регистрирует локальный
+обработчик запуска Epic и использует авторизацию из Heroic через Legendary.
+
 ## 🧭 Как пользоваться
 
 1. Откройте раздел **«Установка»** и нажмите **«Установить»**. Если приложение попросит пакеты, выполните показанную команду в терминале.
